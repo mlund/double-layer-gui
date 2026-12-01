@@ -6,8 +6,10 @@
 //! engine is the `faunus` library, driven on the main thread in chunks so the UI stays
 //! responsive.
 
+mod pb;
+
 use eframe::egui;
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoints};
 use faunus::analysis::{Analyze, DoubleLayerPressure, DoubleLayerPressureBuilder};
 use faunus::backend::{get_medium_str, Backend};
 use faunus::histogram::Histogram;
@@ -24,6 +26,17 @@ const COULOMB_PREFACTOR: f64 = 1389.3545764438197; // TO_CHEMISTRY_UNIT, kJ·Å/
 const N_BINS: usize = 100;
 const SWEEPS_PER_FRAME: usize = 80; // chunk size; tune for responsiveness
 const EQUIL_FRACTION: f64 = 0.2; // discard this fraction of the run before sampling
+const DG_TOOLTIP: &str = "Standard reaction Gibbs energy of 2 Na⁺ → Ca²⁺:\n\
+    K = exp(−ΔG°/RT) = a(Ca²⁺) / a(Na⁺)²,  a(B) = γ(B)·[B]/c°,  c° = 1 mol/L,  RT = 2.479 kJ/mol.\n\
+    Standard state: ideal 1 M solution of the model ions. In the slit, non-ideality is simulated explicitly.\n\n\
+    Equilibrium with a bulk electrolyte (NaCl + CaCl₂; co-ions neglected in the slit, valid for dilute bulk salt) requires\n\
+    ΔG° = −RT ln[a(Ca²⁺)/a(Na⁺)²]_bulk = −RT ln[a(CaCl₂)/a(NaCl)²]_bulk,\n\
+    an electroneutral, measurable combination. Ideal example (γ = 1): 10 mM Na⁺ + 1 mM Ca²⁺ → ΔG° = −5.7 kJ/mol.\n\n\
+    Fixed ΔG° is therefore not a fixed Na/Ca ratio in the slit: raising σ concentrates the counterions, \
+    and both ideal mixing and electrostatics then favour Ca²⁺.\n\
+    High ΔG° → Na⁺; low ΔG° → Ca²⁺.";
+const NA_COLOR: egui::Color32 = egui::Color32::from_rgb(70, 130, 220);
+const CA_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 120, 40);
 const TABLE_ROWS: usize = 20; // N_BINS must be a multiple, so every row averages equally many bins
 
 /// Physical inputs the user controls.
@@ -32,14 +45,72 @@ struct Inputs {
     sigma: f64,   // surface charge density |σ|, e/Å²
     lxy: f64,     // lateral box length, Å
     lz: f64,      // plate separation 2a, Å
-    dg: f64,      // 2 Na⁺ ⇌ Ca²⁺ free energy, kJ/mol
+    dg: f64,      // 2 Na⁺ ⇌ Ca²⁺ standard free energy, kJ/mol (Exchange::DeltaG)
+    exchange: Exchange,
+    a_na_mm: f64, // bulk activities × c°, mM (Exchange::BulkActivities)
+    a_ca_mm: f64,
     n_sweeps: usize,
+}
+
+/// How the Na⁺/Ca²⁺ exchange is specified. Activities avoid any activity-coefficient model:
+/// the user supplies them, and only a(Ca²⁺)/a(Na⁺)² enters.
+#[derive(Clone, Copy, PartialEq)]
+enum Exchange {
+    DeltaG,
+    BulkActivities,
 }
 
 impl Default for Inputs {
     fn default() -> Self {
         // Guldbrand monovalent reference: σ₀=0.2244 C/m², 80 ions, 2a=21 Å, high dG ⇒ pure Na.
-        Self { sigma: 0.014006, lxy: 53.44, lz: 21.0, dg: 20.0, n_sweeps: 20000 }
+        Self {
+            sigma: 0.014006,
+            lxy: 53.44,
+            lz: 21.0,
+            dg: 20.0,
+            exchange: Exchange::DeltaG,
+            a_na_mm: 10.0,
+            a_ca_mm: 1.0,
+            n_sweeps: 20000,
+        }
+    }
+}
+
+impl Inputs {
+    /// ΔG° [kJ/mol] of 2 Na⁺ → Ca²⁺ that the simulation uses.
+    fn delta_g(&self) -> f64 {
+        match self.exchange {
+            Exchange::DeltaG => self.dg,
+            Exchange::BulkActivities => {
+                let (na, ca) = (self.a_na_mm / 1e3, self.a_ca_mm / 1e3); // relative to c° = 1 M
+                -R_IN_KJ_PER_MOL * TEMPERATURE * (ca / (na * na)).ln()
+            }
+        }
+    }
+}
+
+/// Display unit for σ; the simulation always works in e/Å².
+#[derive(Clone, Copy, PartialEq, Default)]
+enum SigmaUnit {
+    #[default]
+    EPerA2,
+    CPerM2,
+}
+
+impl SigmaUnit {
+    const C_PER_M2_PER_E_PER_A2: f64 = 16.021_766_34; // e / (1 Å²) in C/m²
+
+    fn factor(self) -> f64 {
+        match self {
+            Self::EPerA2 => 1.0,
+            Self::CPerM2 => Self::C_PER_M2_PER_E_PER_A2,
+        }
+    }
+    fn to_e_per_a2(self, value: f64) -> f64 {
+        value / self.factor()
+    }
+    fn from_e_per_a2(self, sigma: f64) -> f64 {
+        sigma * self.factor()
     }
 }
 
@@ -134,7 +205,7 @@ propagate:
         total_charge = d.total_charge,
         dp = dp,
         spec_weight = spec_weight,
-        dg = inp.dg,
+        dg = inp.delta_g(),
     )
 }
 
@@ -158,6 +229,8 @@ struct Sim {
     /// Kept so exported data can say what produced it; the GUI inputs may have changed since.
     inputs: Inputs,
     sigma_eff: f64,
+    /// Mean-field reference; None if the solver failed to converge.
+    pb: Option<pb::PbSolution>,
 }
 
 impl Sim {
@@ -202,6 +275,7 @@ impl Sim {
             equil: (inp.n_sweeps as f64 * EQUIL_FRACTION) as usize,
             inputs: inp.clone(),
             sigma_eff: d.sigma_eff,
+            pb: pb_reference(inp, d),
             mc,
             dlp,
         })
@@ -237,8 +311,8 @@ impl Sim {
     }
 
     /// Profiles merged into `TABLE_ROWS` wider bins: a short table people can read and paste.
-    /// Rows: (z, distance from lower wall, Na+, Ca2+), concentrations in mM.
-    fn coarse_table(&self) -> Vec<[f64; 4]> {
+    /// Rows: (z, distance from lower wall, Na⁺, Ca²⁺, Na⁺ PB, Ca²⁺ PB), concentrations in mM.
+    fn coarse_table(&self) -> Vec<[f64; 6]> {
         let (na, ca) = (self.profile(&self.rho_na), self.profile(&self.rho_ca));
         let group = (na.len() / TABLE_ROWS).max(1);
         let half_gap = N_BINS as f64 * self.bin_width / 2.0;
@@ -249,27 +323,52 @@ impl Sim {
                 let z = a.iter().map(|p| p[0]).sum::<f64>() / n;
                 let c_na = a.iter().map(|p| p[1]).sum::<f64>() / n;
                 let c_ca = b.iter().map(|p| p[1]).sum::<f64>() / n;
-                [z, z + half_gap, c_na, c_ca]
+                let (pb_na, pb_ca) = self.pb_mm(z);
+                [z, z + half_gap, c_na, c_ca, pb_na, pb_ca]
             })
             .collect()
+    }
+
+    /// PB (Na⁺, Ca²⁺) in mM at z; NaN if PB failed, which shows as "NaN" rather than a fake zero.
+    fn pb_mm(&self, z: f64) -> (f64, f64) {
+        let to_mm = 1e3 / MOLAR_TO_INV_ANGSTROM3;
+        self.pb.as_ref().map_or((f64::NAN, f64::NAN), |pb| {
+            let (na, ca) = pb.at(z);
+            (na * to_mm, ca * to_mm)
+        })
+    }
+
+    /// PB curves across the whole gap for plotting, `points` samples each; empty if PB failed.
+    fn pb_profiles(&self, points: usize) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+        if self.pb.is_none() {
+            return (Vec::new(), Vec::new());
+        }
+        let a = self.inputs.lz / 2.0;
+        (0..=points)
+            .map(|i| {
+                let z = -a + 2.0 * a * i as f64 / points as f64;
+                let (na, ca) = self.pb_mm(z);
+                ([z, na], [z, ca])
+            })
+            .unzip()
     }
 
     fn table_csv(&self) -> String {
         let i = &self.inputs;
         let mut s = format!(
-            "# double-layer-gui {}: sigma_eff={:.6} e/A2, Lxy={} A, 2a={} A, dG={} kJ/mol, sweeps={}/{}, samples={}\n\
-             z_A,x_from_wall_A,Na_mM,Ca_mM\n",
+            "# double-layer-gui {}: sigma_eff={:.6} e/A2, Lxy={} A, 2a={} A, dG={:.4} kJ/mol, sweeps={}/{}, samples={}\n\
+             z_A,x_from_wall_A,Na_mM,Ca_mM,Na_PB_mM,Ca_PB_mM\n",
             env!("CARGO_PKG_VERSION"),
             self.sigma_eff,
             i.lxy,
             i.lz,
-            i.dg,
+            i.delta_g(),
             self.steps_done,
             i.n_sweeps,
             self.samples,
         );
-        for [z, x, na, ca] in self.coarse_table() {
-            s.push_str(&format!("{z:.3},{x:.3},{na:.2},{ca:.2}\n"));
+        for [z, x, na, ca, pb_na, pb_ca] in self.coarse_table() {
+            s.push_str(&format!("{z:.3},{x:.3},{na:.2},{ca:.2},{pb_na:.2},{pb_ca:.2}\n"));
         }
         s
     }
@@ -281,6 +380,26 @@ impl Sim {
         let mean = count_sum / self.samples as f64;
         1e3 * mean / (self.volume * MOLAR_TO_INV_ANGSTROM3)
     }
+}
+
+/// Mean-field reference for the same walls, gap and exchange equilibrium as the simulation.
+fn pb_reference(inp: &Inputs, d: &Derived) -> Option<pb::PbSolution> {
+    let bjerrum = COULOMB_PREFACTOR / (EPS_R * R_IN_KJ_PER_MOL * TEMPERATURE);
+    // K is dimensionless with c° = 1 M; the solver wants c_Ca/c_Na² in number densities.
+    let k_exchange = (-inp.delta_g() / (R_IN_KJ_PER_MOL * TEMPERATURE)).exp() / MOLAR_TO_INV_ANGSTROM3;
+    pb::PbSolution::solve(bjerrum, d.sigma_eff, inp.lz / 2.0, k_exchange)
+}
+
+/// Fraction of the counterion charge carried by Ca²⁺.
+fn ca_charge_fraction(na_mm: f64, ca_mm: f64) -> f64 {
+    2.0 * ca_mm / (na_mm + 2.0 * ca_mm)
+}
+
+/// Selectivity coefficient from mean slit molarities: ([Ca²⁺]/c°)/([Na⁺]/c°)² divided by
+/// K = exp(−ΔG°/RT). 1 = ideal mixing; > 1 = the slit takes up more Ca²⁺ than that.
+fn selectivity(na_mm: f64, ca_mm: f64, delta_g: f64) -> f64 {
+    let (na, ca) = (na_mm / 1e3, ca_mm / 1e3);
+    ca / (na * na) * (delta_g / (R_IN_KJ_PER_MOL * TEMPERATURE)).exp()
 }
 
 /// Read `{mean, error}` (mM) for a key from an already-built analysis report.
@@ -320,6 +439,7 @@ fn fonts_with_symbol_fallback() -> egui::FontDefinitions {
 #[derive(Default)]
 struct App {
     inputs: Inputs,
+    sigma_unit: SigmaUnit, // display only; changing it must not mark inputs dirty
     sim: Option<Sim>,
     running: bool,
     dirty: bool, // inputs changed since the current sim was built
@@ -394,22 +514,64 @@ impl eframe::App for App {
                 .on_hover_text("Two uniformly charged walls with explicit point-charge counterions; the mono/divalent mix is set by the exchange free energy ΔG°.");
             egui::Grid::new("input_grid").num_columns(2).show(ui, |ui| {
                 let mut changed = false;
-                changed |= input_field(ui, "surface charge σ [e/Å²]", &mut self.inputs.sigma, 0.0001, 0.0001..=0.1,
-                    "Surface charge density of each wall (0.014006 e/Å² = Guldbrand's 0.2244 C/m²).");
+                ui.label("surface charge σ");
+                ui.horizontal(|ui| {
+                    let unit = self.sigma_unit;
+                    let mut shown = unit.from_e_per_a2(self.inputs.sigma);
+                    let speed = 0.0001 * unit.from_e_per_a2(1.0);
+                    let range = unit.from_e_per_a2(0.0001)..=unit.from_e_per_a2(0.1);
+                    if ui
+                        .add(egui::DragValue::new(&mut shown).speed(speed).range(range).max_decimals(6))
+                        .on_hover_text("Surface charge density of each wall. Guldbrand: 0.2244 C/m² = 0.014006 e/Å².")
+                        .changed()
+                    {
+                        self.inputs.sigma = unit.to_e_per_a2(shown);
+                        changed = true;
+                    }
+                    egui::ComboBox::from_id_salt("sigma_unit")
+                        .selected_text(match unit {
+                            SigmaUnit::EPerA2 => "e/Å²",
+                            SigmaUnit::CPerM2 => "C/m²",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.sigma_unit, SigmaUnit::EPerA2, "e/Å²");
+                            ui.selectable_value(&mut self.sigma_unit, SigmaUnit::CPerM2, "C/m²");
+                        })
+                        .response
+                        .on_hover_text("Unit for σ (1 e/Å² = 16.022 C/m²). Display only.");
+                });
+                ui.end_row();
                 changed |= input_field(ui, "lateral box length [Å]", &mut self.inputs.lxy, 0.5, 10.0..=300.0,
                     "Side of the periodic x–y box. With σ it fixes the ion count via electroneutrality.");
                 changed |= input_field(ui, "plate separation 2a [Å]", &mut self.inputs.lz, 0.5, 4.0..=60.0,
                     "Wall-to-wall distance. Guldbrand: 21 Å (monovalent), 12 Å (divalent attraction).");
-                changed |= input_field(ui, "ΔG° (2 Na⁺ ⇌ Ca²⁺) [kJ/mol]", &mut self.inputs.dg, 0.5, -60.0..=60.0,
-                    "Standard reaction Gibbs energy of 2 Na⁺ → Ca²⁺:\n\
-                     K = exp(−ΔG°/RT) = a(Ca²⁺) / a(Na⁺)²,  a(B) = γ(B)·[B]/c°,  c° = 1 mol/L,  RT = 2.479 kJ/mol.\n\
-                     Standard state: ideal 1 M solution of the model ions. In the slit, non-ideality is simulated explicitly.\n\n\
-                     Equilibrium with a bulk electrolyte (NaCl + CaCl₂; co-ions neglected in the slit, valid for dilute bulk salt) requires\n\
-                     ΔG° = −RT ln[a(Ca²⁺)/a(Na⁺)²]_bulk = −RT ln[a(CaCl₂)/a(NaCl)²]_bulk,\n\
-                     an electroneutral, measurable combination. Ideal example (γ = 1): 10 mM Na⁺ + 1 mM Ca²⁺ → ΔG° = −5.7 kJ/mol.\n\n\
-                     Fixed ΔG° is therefore not a fixed Na/Ca ratio in the slit: raising σ concentrates the counterions, \
-                     and both ideal mixing and electrostatics then favour Ca²⁺.\n\
-                     High ΔG° → Na⁺; low ΔG° → Ca²⁺.");
+
+                ui.label("Na⁺/Ca²⁺ exchange set by");
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .radio_value(&mut self.inputs.exchange, Exchange::DeltaG, "ΔG°")
+                        .on_hover_text("Enter the standard reaction Gibbs energy directly.")
+                        .changed();
+                    changed |= ui
+                        .radio_value(&mut self.inputs.exchange, Exchange::BulkActivities, "bulk activities")
+                        .on_hover_text("Enter bulk ion activities; ΔG° = −RT ln[a(Ca²⁺)/a(Na⁺)²]. Exact, no activity-coefficient model.")
+                        .changed();
+                });
+                ui.end_row();
+                match self.inputs.exchange {
+                    Exchange::DeltaG => {
+                        changed |= input_field(ui, "ΔG° (2 Na⁺ ⇌ Ca²⁺) [kJ/mol]", &mut self.inputs.dg, 0.5, -60.0..=60.0, DG_TOOLTIP);
+                    }
+                    Exchange::BulkActivities => {
+                        let tip = "Bulk activity × c°, i.e. γ·[B] in mM. Only a(Ca²⁺)/a(Na⁺)² = a(CaCl₂)/a(NaCl)² matters, \
+                                   an electroneutral and measurable combination.";
+                        changed |= input_field(ui, "bulk a(Na⁺) [mM]", &mut self.inputs.a_na_mm, 0.1, 1e-3..=5000.0, tip);
+                        changed |= input_field(ui, "bulk a(Ca²⁺) [mM]", &mut self.inputs.a_ca_mm, 0.1, 1e-6..=5000.0, tip);
+                        ui.label("⇒ ΔG°");
+                        ui.label(format!("{:.3} kJ/mol", self.inputs.delta_g())).on_hover_text(DG_TOOLTIP);
+                        ui.end_row();
+                    }
+                }
                 changed |= input_field(ui, "number of sweeps", &mut self.inputs.n_sweeps, 500.0, 1000..=2_000_000,
                     "MC sweeps (1 sweep = one move per ion). The first 20 % are equilibration, not sampled.");
                 if changed {
@@ -474,17 +636,20 @@ impl eframe::App for App {
                 return;
             };
             egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("profile_table").num_columns(4).striped(true).show(ui, |ui| {
+                egui::Grid::new("profile_table").num_columns(6).striped(true).show(ui, |ui| {
                     ui.label("z [Å]").on_hover_text("Position relative to the midplane.");
                     ui.label("x [Å]").on_hover_text("Distance from the lower wall.");
-                    ui.label("[Na⁺] [mM]");
-                    ui.label("[Ca²⁺] [mM]");
+                    ui.label("[Na⁺]").on_hover_text("Simulation, mM.");
+                    ui.label("[Ca²⁺]").on_hover_text("Simulation, mM.");
+                    ui.label("[Na⁺] PB").on_hover_text("Poisson–Boltzmann (mean field), mM.");
+                    ui.label("[Ca²⁺] PB").on_hover_text("Poisson–Boltzmann (mean field), mM.");
                     ui.end_row();
-                    for [z, x, na, ca] in sim.coarse_table() {
-                        ui.label(format!("{z:.2}"));
-                        ui.label(format!("{x:.2}"));
-                        ui.label(format!("{na:.1}"));
-                        ui.label(format!("{ca:.1}"));
+                    for row in sim.coarse_table() {
+                        ui.label(format!("{:.2}", row[0]));
+                        ui.label(format!("{:.2}", row[1]));
+                        for c in &row[2..] {
+                            ui.label(format!("{c:.1}"));
+                        }
                         ui.end_row();
                     }
                 });
@@ -495,28 +660,58 @@ impl eframe::App for App {
             if let Some(sim) = self.sim.as_ref() {
                 ui.label(format!("samples: {}", sim.samples));
                 let report = Analyze::<Backend>::to_yaml(&sim.dlp); // built once per frame
-                egui::Grid::new("pressure_table").num_columns(2).striped(true).show(ui, |ui| {
-                    let prow = |ui: &mut egui::Ui, name: &str, key: &str, hover: &str| {
+                let (na_mm, ca_mm) = (sim.molarity_mm(sim.count_na_sum), sim.molarity_mm(sim.count_ca_sum));
+                let dg = sim.inputs.delta_g();
+                let to_mm = 1e3 / MOLAR_TO_INV_ANGSTROM3;
+                let pb = sim.pb.as_ref();
+                let pb_mean = pb.map(|pb| {
+                    let (na, ca) = pb.mean();
+                    (na * to_mm, ca * to_mm)
+                });
+                let num = |v: Option<f64>, digits: usize| match v {
+                    Some(v) if v.is_finite() => format!("{v:.digits$}"),
+                    _ => "–".to_owned(),
+                };
+                let mc = |v: f64| (sim.samples > 0).then_some(v);
+                egui::Grid::new("results").num_columns(3).striped(true).show(ui, |ui| {
+                    ui.label("");
+                    ui.strong("simulation").on_hover_text("Monte Carlo: explicit ions, includes ion–ion correlations.");
+                    ui.strong("Poisson–Boltzmann").on_hover_text("Mean-field theory for the same walls and exchange equilibrium: no correlations.");
+                    ui.end_row();
+                    let prow = |ui: &mut egui::Ui, name: &str, key: &str, pb_value: Option<f64>, hover: &str| {
                         ui.label(name).on_hover_text(hover);
                         let txt = report
                             .as_ref()
                             .and_then(|r| stat(r, key))
-                            .map_or_else(|| "-".to_owned(), |(m, e)| format!("{m:.1} ± {e:.1} mM"));
+                            .map_or_else(|| "–".to_owned(), |(m, e)| format!("{m:.1} ± {e:.1}"));
                         ui.label(txt);
+                        ui.label(num(pb_value, 1));
                         ui.end_row();
                     };
                     // Pressures come out as kT·concentration; say so, or "mM" reads as an ion concentration.
-                    prow(ui, "p_ideal / kT", "p_ideal/mM", "Entropic term kT·Σ c(0): the total ion concentration at the midplane. 1 mM·kT ≈ 2.48 kPa at 298 K.");
-                    prow(ui, "p_corr / kT", "p_corr/mM", "Configurational (electrostatic) term; its correlation part is the attraction. 1 mM·kT ≈ 2.48 kPa.");
-                    prow(ui, "p_osm / kT (total)", "p_osm/mM", "Total osmotic (disjoining) pressure. Positive = repulsive, negative = attractive. 1 mM·kT ≈ 2.48 kPa.");
-                    ui.end_row();
-                    let mrow = |ui: &mut egui::Ui, name: &str, count_sum: f64, hover: &str| {
+                    let pb_p = pb.map(|pb| pb.pressure() * to_mm);
+                    prow(ui, "p_ideal / kT [mM]", "p_ideal/mM", pb_p,
+                        "Entropic term kT·Σ c(0): the total ion concentration at the midplane. 1 mM·kT ≈ 2.48 kPa at 298 K.");
+                    prow(ui, "p_corr / kT [mM]", "p_corr/mM", pb.map(|_| 0.0),
+                        "Electrostatic force across the midplane; negative = attraction from ion–ion correlations. Zero in mean field. 1 mM·kT ≈ 2.48 kPa.");
+                    prow(ui, "p_osm / kT [mM]", "p_osm/mM", pb_p,
+                        "Total osmotic (disjoining) pressure. Positive = repulsive, negative = attractive. 1 mM·kT ≈ 2.48 kPa.");
+                    let row = |ui: &mut egui::Ui, name: &str, mc_v: Option<f64>, pb_v: Option<f64>, digits: usize, hover: &str| {
                         ui.label(name).on_hover_text(hover);
-                        ui.label(format!("{:.1} mM", sim.molarity_mm(count_sum)));
+                        ui.label(num(mc_v, digits));
+                        ui.label(num(pb_v, digits));
                         ui.end_row();
                     };
-                    mrow(ui, "[Na⁺]", sim.count_na_sum, "Mean Na⁺ concentration over the whole slit volume.");
-                    mrow(ui, "[Ca²⁺]", sim.count_ca_sum, "Mean Ca²⁺ concentration over the whole slit volume.");
+                    row(ui, "[Na⁺] [mM]", mc(na_mm), pb_mean.map(|m| m.0), 1, "Mean Na⁺ concentration over the slit.");
+                    row(ui, "[Ca²⁺] [mM]", mc(ca_mm), pb_mean.map(|m| m.1), 1, "Mean Ca²⁺ concentration over the slit.");
+                    row(ui, "Ca²⁺ charge fraction", mc(ca_charge_fraction(na_mm, ca_mm)),
+                        pb_mean.map(|(na, ca)| ca_charge_fraction(na, ca)), 3,
+                        "Share of the counterion charge carried by Ca²⁺: 2[Ca²⁺]/([Na⁺] + 2[Ca²⁺]).");
+                    row(ui, "selectivity K_sel", mc(selectivity(na_mm, ca_mm, dg)),
+                        pb_mean.map(|(na, ca)| selectivity(na, ca, dg)), 2,
+                        "([Ca²⁺]/c°)/([Na⁺]/c°)² in the slit divided by K = exp(−ΔG°/RT).\n\
+                         1 = slit composition as in an ideal solution with the bulk's exchange equilibrium;\n\
+                         > 1 = the slit takes up more Ca²⁺ (electrostatics and the uneven profile both raise it).");
                 });
 
                 ui.separator();
@@ -528,8 +723,11 @@ impl eframe::App for App {
                     .y_axis_label("c [mM]")
                     .height(320.0)
                     .show(ui, |plot| {
-                        plot.line(Line::new(PlotPoints::from(sim.profile(&sim.rho_na))).name("Na⁺"));
-                        plot.line(Line::new(PlotPoints::from(sim.profile(&sim.rho_ca))).name("Ca²⁺"));
+                        plot.line(Line::new(PlotPoints::from(sim.profile(&sim.rho_na))).color(NA_COLOR).name("Na⁺"));
+                        plot.line(Line::new(PlotPoints::from(sim.profile(&sim.rho_ca))).color(CA_COLOR).name("Ca²⁺"));
+                        let (na_pb, ca_pb) = sim.pb_profiles(200);
+                        plot.line(Line::new(PlotPoints::from(na_pb)).color(NA_COLOR).style(LineStyle::dashed_loose()).name("Na⁺ PB"));
+                        plot.line(Line::new(PlotPoints::from(ca_pb)).color(CA_COLOR).style(LineStyle::dashed_loose()).name("Ca²⁺ PB"));
                     });
             } else {
                 ui.label("Set the inputs above and press Start.");
@@ -545,6 +743,54 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_g_from_bulk_activities() {
+        let rt = R_IN_KJ_PER_MOL * TEMPERATURE;
+        let with = |na, ca| Inputs { exchange: Exchange::BulkActivities, a_na_mm: na, a_ca_mm: ca, ..Inputs::default() };
+        // a(Ca)/a(Na)² = 0.01/0.1² = 1 ⇒ ΔG° = 0.
+        assert!(with(100.0, 10.0).delta_g().abs() < 1e-12);
+        // 0.001/0.01² = 10 ⇒ ΔG° = −RT ln 10.
+        assert!((with(10.0, 1.0).delta_g() + rt * 10f64.ln()).abs() < 1e-12);
+        // Direct mode ignores the activities.
+        assert_eq!(Inputs { exchange: Exchange::DeltaG, dg: 3.0, ..with(10.0, 1.0) }.delta_g(), 3.0);
+    }
+
+    #[test]
+    fn sigma_units_match_guldbrand() {
+        // Guldbrand et al.: 0.2244 C/m² is the 0.014006 e/Å² default.
+        assert!((SigmaUnit::CPerM2.to_e_per_a2(0.2244) - 0.014006).abs() < 1e-6);
+        assert!((SigmaUnit::CPerM2.from_e_per_a2(0.014006) - 0.2244).abs() < 1e-4);
+        assert_eq!(SigmaUnit::EPerA2.to_e_per_a2(0.01), 0.01);
+    }
+
+    #[test]
+    fn slit_composition_measures() {
+        let rt = R_IN_KJ_PER_MOL * TEMPERATURE;
+        // Equal molarities: Ca²⁺ carries 2 of every 3 charges.
+        assert!((ca_charge_fraction(100.0, 100.0) - 2.0 / 3.0).abs() < 1e-12);
+        // Ideal mixing reproduces K = 0.1/0.1² = 10 exactly ⇒ K_sel = 1.
+        assert!((selectivity(100.0, 100.0, -rt * 10f64.ln()) - 1.0).abs() < 1e-12);
+        // Twice the ideal Ca²⁺ ⇒ K_sel = 2.
+        assert!((selectivity(100.0, 200.0, -rt * 10f64.ln()) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pb_reference_uses_input_units() {
+        let rt = R_IN_KJ_PER_MOL * TEMPERATURE;
+        let inp = Inputs { dg: -rt * 10f64.ln(), ..Inputs::default() };
+        let d = Derived::from(&inp);
+        let pb = pb_reference(&inp, &d).expect("PB converges");
+        // Local exchange equilibrium in molar units: (c_Ca/c°)/(c_Na/c°)² = K = 10 at every z.
+        for z in [0.0, 4.0, -9.0] {
+            let (na, ca) = pb.at(z);
+            let (na, ca) = (na / MOLAR_TO_INV_ANGSTROM3, ca / MOLAR_TO_INV_ANGSTROM3);
+            assert!((ca / (na * na) - 10.0).abs() < 1e-9, "z={z}: {}", ca / (na * na));
+        }
+        // Counterions in the half gap neutralize one wall of charge σ_eff.
+        let (na, ca) = pb.mean();
+        assert!(((na + 2.0 * ca) * inp.lz / 2.0 - d.sigma_eff).abs() < 1e-6 * d.sigma_eff);
+    }
 
     #[test]
     fn default_is_guldbrand_monovalent() {
@@ -572,6 +818,13 @@ mod tests {
         assert_eq!(table.len(), TABLE_ROWS);
         assert!((table[0][1] - inp.lz / (2.0 * TABLE_ROWS as f64)).abs() < 1e-9, "first row at half a coarse bin from the wall");
         assert_eq!(sim.table_csv().lines().count(), TABLE_ROWS + 2, "provenance + header + rows");
+        // PB columns: midpoint sum of the counterion charge over the gap neutralizes both walls.
+        let row_width = inp.lz / TABLE_ROWS as f64;
+        let to_density = 1e-3 * MOLAR_TO_INV_ANGSTROM3; // mM → Å⁻³
+        let charge: f64 = table.iter().map(|r| (r[4] + 2.0 * r[5]) * to_density * row_width).sum();
+        // Midpoint rule on 20 rows of a steep profile (contact ≈ 25× midplane) undershoots by a few %;
+        // unit or valence mistakes would be off by factors of 2–1000.
+        assert!((charge / (2.0 * d.sigma_eff) - 1.0).abs() < 0.05, "PB charge ratio {}", charge / (2.0 * d.sigma_eff));
         let report = Analyze::<Backend>::to_yaml(&sim.dlp).expect("report");
         let (p, e) = stat(&report, "p_osm/mM").expect("p_osm");
         assert!(p.is_finite() && e.is_finite(), "p_osm = {p} ± {e}");
