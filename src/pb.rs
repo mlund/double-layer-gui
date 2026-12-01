@@ -27,7 +27,7 @@ impl PbSolution {
         let target = 4.0 * std::f64::consts::PI * bjerrum * sigma;
         let shoot = |n: f64| integrate(bjerrum, half_gap, k_exchange, n, false).map(|(slope, _)| slope);
         let (mut lo, mut hi) = (1e-30_f64.ln(), 0.0_f64); // n ∈ [1e-30, 1] Å⁻³
-        for _ in 0..200 {
+        for _ in 0..60 { // ln-range 69 / 2⁶⁰ is below f64 resolution
             let mid = 0.5 * (lo + hi);
             match shoot(mid.exp()) {
                 Some(slope) if slope < target => lo = mid,
