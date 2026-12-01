@@ -6,7 +6,8 @@ license = "Apache-2.0"
 description = "Native/WASM egui app for the Guldbrand electric double-layer simulation (faunus)"
 
 [dependencies]
-faunus = { git = "https://github.com/mlund/faunus-rs.git", default-features = false }
+# Pinned: newer faunus made the modules used here private.
+faunus = { git = "https://github.com/mlund/faunus-rs.git", rev = "b6196b8118db3f3499be194796470f1b19f46bff", default-features = false }
 eframe = "0.29"
 egui_plot = "0.29"
 rand = "0.8"
