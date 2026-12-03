@@ -30,15 +30,27 @@ pub struct Inputs {
     pub exchange: Exchange,
     pub a_na_mm: f64, // bulk activities × c°, mM (Exchange::BulkActivities)
     pub a_ca_mm: f64,
+    pub ca_fraction: f64, // requested Ca²⁺ share of the counterion charge (Exchange::FixedFraction)
     pub n_sweeps: usize,
 }
 
-/// How the Na⁺/Ca²⁺ exchange is specified. Activities avoid any activity-coefficient model:
+/// How the Na⁺/Ca²⁺ mix is specified. Activities avoid any activity-coefficient model:
 /// the user supplies them, and only a(Ca²⁺)/a(Na⁺)² enters.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Exchange {
     DeltaG,
     BulkActivities,
+    /// Closed slit, e.g. a lamellar phase whose surfactant mix fixes Na:Ca.
+    FixedFraction,
+}
+
+/// The two physical ensembles behind the input modes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Composition {
+    /// Slit exchanges 2 Na⁺ ⇌ Ca²⁺ with a bulk at this ΔG° [kJ/mol].
+    Open { delta_g: f64 },
+    /// Fixed Ca²⁺ charge fraction; no exchange.
+    Closed { ca_fraction: f64 },
 }
 
 impl Default for Inputs {
@@ -52,20 +64,33 @@ impl Default for Inputs {
             exchange: Exchange::DeltaG,
             a_na_mm: 10.0,
             a_ca_mm: 1.0,
+            ca_fraction: 0.2,
             n_sweeps: 20000,
         }
     }
 }
 
 impl Inputs {
-    /// ΔG° [kJ/mol] of 2 Na⁺ → Ca²⁺ that the simulation uses.
-    pub fn delta_g(&self) -> f64 {
+    /// The requested composition (before rounding to whole ions; see `Derived`).
+    pub fn composition(&self) -> Composition {
         match self.exchange {
-            Exchange::DeltaG => self.dg,
+            Exchange::DeltaG => Composition::Open { delta_g: self.dg },
             Exchange::BulkActivities => {
                 let (na, ca) = (self.a_na_mm / 1e3, self.a_ca_mm / 1e3); // relative to c° = 1 M
-                -R_IN_KJ_PER_MOL * TEMPERATURE * (ca / (na * na)).ln()
+                Composition::Open { delta_g: -R_IN_KJ_PER_MOL * TEMPERATURE * (ca / (na * na)).ln() }
             }
+            Exchange::FixedFraction => Composition::Closed { ca_fraction: self.ca_fraction },
+        }
+    }
+
+}
+
+impl Composition {
+    /// Provenance for exported data.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Open { delta_g } => format!("dG={delta_g:.4} kJ/mol"),
+            Self::Closed { ca_fraction } => format!("Ca_fraction={ca_fraction:.4} (closed)"),
         }
     }
 }
@@ -101,6 +126,9 @@ pub struct Derived {
     pub sigma_eff: f64,      // n/(2·Lxy²), so the walls exactly neutralize the integer ions
     pub k: usize,            // counterions per half
     pub ca_slots: usize,     // max Ca²⁺ per half
+    pub ca_per_half: usize,  // Ca²⁺ per half at the start (fixed if Closed)
+    /// What is simulated: a Closed fraction is rounded to whole Ca²⁺, as σ is to whole ions.
+    pub composition: Composition,
 }
 
 impl Derived {
@@ -108,7 +136,15 @@ impl Derived {
         let raw = 2.0 * inp.sigma * inp.lxy * inp.lxy;
         let total_charge = (((raw / 4.0).round() as usize) * 4).max(4);
         let sigma_eff = total_charge as f64 / (2.0 * inp.lxy * inp.lxy);
-        Self { total_charge, sigma_eff, k: total_charge / 2, ca_slots: total_charge / 4 }
+        let ca_slots = total_charge / 4;
+        let (ca_per_half, composition) = match inp.composition() {
+            open @ Composition::Open { .. } => (0, open),
+            Composition::Closed { ca_fraction } => {
+                let n = (ca_fraction.clamp(0.0, 1.0) * ca_slots as f64).round() as usize;
+                (n, Composition::Closed { ca_fraction: n as f64 / ca_slots as f64 })
+            }
+        };
+        Self { total_charge, sigma_eff, k: total_charge / 2, ca_slots, ca_per_half, composition }
     }
 }
 
@@ -120,6 +156,19 @@ pub fn make_yaml(inp: &Inputs, d: &Derived) -> String {
     let half_lz = inp.lz / 2.0;
     let dp = ((inp.lz / 4.0) * 100.0).round() / 100.0;
     let spec_weight = (d.total_charge / 10).max(1);
+    // A closed slit has no bulk to exchange with, so no exchange move.
+    let speciation = match d.composition {
+        Composition::Open { delta_g } => format!(
+            r#"        - !SpeciationMove
+          temperature: {TEMPERATURE}
+          weight: {spec_weight}
+          reactions:
+            - ["na_lo + na_lo = ca_lo", !dG {delta_g}]
+            - ["na_up + na_up = ca_up", !dG {delta_g}]
+"#
+        ),
+        Composition::Closed { .. } => String::new(),
+    };
     format!(
         r#"atoms:
   - {{ name: Na, charge: 1.0, sigma: 0.0, mass: 23.0 }}
@@ -149,10 +198,10 @@ system:
       - {{ selection: "molecule na_lo ca_lo", function: "1000000.0 if z > 0 else 0.0" }}
       - {{ selection: "molecule na_up ca_up", function: "1000000.0 if z < 0 else 0.0" }}
   blocks:
-    - {{ molecule: na_lo, N: {k}, active: {k}, insert: !RandomAtomPos {{ directions: xy }} }}
-    - {{ molecule: na_up, N: {k}, active: {k}, insert: !RandomAtomPos {{ directions: xy }} }}
-    - {{ molecule: ca_lo, N: {ca_slots}, active: 0, insert: !RandomAtomPos {{ directions: xy }} }}
-    - {{ molecule: ca_up, N: {ca_slots}, active: 0, insert: !RandomAtomPos {{ directions: xy }} }}
+    - {{ molecule: na_lo, N: {k}, active: {na_active}, insert: !RandomAtomPos {{ directions: xy }} }}
+    - {{ molecule: na_up, N: {k}, active: {na_active}, insert: !RandomAtomPos {{ directions: xy }} }}
+    - {{ molecule: ca_lo, N: {ca_slots}, active: {ca_active}, insert: !RandomAtomPos {{ directions: xy }} }}
+    - {{ molecule: ca_up, N: {ca_slots}, active: {ca_active}, insert: !RandomAtomPos {{ directions: xy }} }}
 propagate:
   seed: !Fixed 42
   criterion: Metropolis
@@ -165,13 +214,7 @@ propagate:
         - !TranslateMolecule {{ molecule: na_up, dp: {dp}, weight: {k} }}
         - !TranslateMolecule {{ molecule: ca_lo, dp: {dp}, weight: {ca_slots} }}
         - !TranslateMolecule {{ molecule: ca_up, dp: {dp}, weight: {ca_slots} }}
-        - !SpeciationMove
-          temperature: {temp}
-          weight: {spec_weight}
-          reactions:
-            - ["na_lo + na_lo = ca_lo", !dG {dg}]
-            - ["na_up + na_up = ca_up", !dG {dg}]
-"#,
+{speciation}"#,
         lxy = inp.lxy,
         lz = inp.lz,
         eps_r = EPS_R,
@@ -185,8 +228,9 @@ propagate:
         n_sweeps = inp.n_sweeps,
         total_charge = d.total_charge,
         dp = dp,
-        spec_weight = spec_weight,
-        dg = inp.delta_g(),
+        na_active = d.k - 2 * d.ca_per_half,
+        ca_active = d.ca_per_half,
+        speciation = speciation,
     )
 }
 
@@ -257,7 +301,7 @@ impl Sim {
             equil: (inp.n_sweeps as f64 * EQUIL_FRACTION) as usize,
             inputs: inp.clone(),
             sigma_eff: d.sigma_eff,
-            pb: pb_reference(inp, d.sigma_eff),
+            pb: pb_reference(d.composition, d.sigma_eff, inp.lz / 2.0),
             mc,
             dlp,
         })
@@ -265,7 +309,10 @@ impl Sim {
 
     /// Sample the pressure analysis and accumulate per-species density + molarity.
     pub fn summary(&self) -> Summary {
-        let delta_g = self.inputs.delta_g();
+        let delta_g = match self.inputs.composition() {
+            Composition::Open { delta_g } => Some(delta_g),
+            Composition::Closed { .. } => None,
+        };
         let sampled = self.samples > 0;
         let report = if sampled { Analyze::<Backend>::to_yaml(&self.dlp) } else { None };
         let p = |key| report.as_ref().and_then(|r| stat(r, key));
@@ -282,8 +329,9 @@ impl Sim {
             na_mm,
             ca_mm,
             ca_fraction: both.map(|(na, ca)| ca_charge_fraction(na, ca)),
-            selectivity: both.map(|(na, ca)| selectivity(na, ca, delta_g)),
-            pb: self.pb.as_ref().map(|pb| PbSummary::from(pb, delta_g)),
+            selectivity: both.zip(delta_g).map(|((na, ca), dg)| selectivity(na, ca, dg)),
+            delta_g,
+            pb: self.pb.as_ref().map(PbSummary::from),
         }
     }
 
@@ -377,13 +425,13 @@ impl Sim {
     pub fn table_csv(&self) -> String {
         let i = &self.inputs;
         let mut s = format!(
-            "# double-layer-gui {}: sigma_eff={:.6} e/A2, Lxy={} A, 2a={} A, dG={:.4} kJ/mol, sweeps={}/{}, samples={}\n\
+            "# double-layer-gui {}: sigma_eff={:.6} e/A2, Lxy={} A, 2a={} A, {}, sweeps={}/{}, samples={}\n\
              z_A,x_from_wall_A,Na_mM,Ca_mM,Na_PB_mM,Ca_PB_mM\n",
             env!("CARGO_PKG_VERSION"),
             self.sigma_eff,
             i.lxy,
             i.lz,
-            i.delta_g(),
+            Derived::from(i).composition.describe(),
             self.steps_done,
             i.n_sweeps,
             self.samples,
@@ -417,6 +465,8 @@ pub struct Summary {
     pub ca_mm: Option<f64>,
     pub ca_fraction: Option<f64>,
     pub selectivity: Option<f64>,
+    /// Input ΔG° if Open; None if Closed (MC gives no bulk equilibrium, PB does).
+    pub delta_g: Option<f64>,
     pub pb: Option<PbSummary>,
 }
 
@@ -428,35 +478,45 @@ pub struct PbSummary {
     pub ca_mm: f64,
     pub ca_fraction: f64,
     pub selectivity: f64,
+    /// ΔG° [kJ/mol] of a bulk in exchange equilibrium with the slit: the input if Open,
+    /// solved for if Closed.
+    pub delta_g: f64,
 }
 
 impl PbSummary {
-    fn from(pb: &pb::PbSolution, delta_g: f64) -> Self {
+    fn from(pb: &pb::PbSolution) -> Self {
         let to_mm = 1e3 / MOLAR_TO_INV_ANGSTROM3;
         let (na, ca) = pb.mean();
         let (na_mm, ca_mm) = (na * to_mm, ca * to_mm);
+        // K' is in Å³; K = K'·c° is dimensionless with c° = 1 M.
+        let delta_g = -R_IN_KJ_PER_MOL * TEMPERATURE * (pb.exchange_constant() * MOLAR_TO_INV_ANGSTROM3).ln();
         Self {
             p: pb.pressure() * to_mm,
             na_mm,
             ca_mm,
             ca_fraction: ca_charge_fraction(na_mm, ca_mm),
             selectivity: selectivity(na_mm, ca_mm, delta_g),
+            delta_g,
         }
     }
 }
 
-/// Mean-field reference for the same walls, gap and exchange equilibrium as the simulation.
-pub fn pb_reference(inp: &Inputs, sigma: f64) -> Option<pb::PbSolution> {
+/// Mean-field reference for walls of charge `sigma` [e/Å²] a distance 2·`half_gap` [Å] apart.
+pub fn pb_reference(composition: Composition, sigma: f64, half_gap: f64) -> Option<pb::PbSolution> {
     let bjerrum = COULOMB_PREFACTOR / (EPS_R * R_IN_KJ_PER_MOL * TEMPERATURE);
-    // K is dimensionless with c° = 1 M; the solver wants c_Ca/c_Na² in number densities.
-    let k_exchange = (-inp.delta_g() / (R_IN_KJ_PER_MOL * TEMPERATURE)).exp() / MOLAR_TO_INV_ANGSTROM3;
-    pb::PbSolution::solve(bjerrum, sigma, inp.lz / 2.0, k_exchange)
+    match composition {
+        Composition::Open { delta_g } => {
+            // K is dimensionless with c° = 1 M; the solver wants c_Ca/c_Na² in number densities.
+            let k_exchange = (-delta_g / (R_IN_KJ_PER_MOL * TEMPERATURE)).exp() / MOLAR_TO_INV_ANGSTROM3;
+            pb::PbSolution::solve(bjerrum, sigma, half_gap, k_exchange)
+        }
+        Composition::Closed { ca_fraction } => pb::PbSolution::solve_fraction(bjerrum, sigma, half_gap, ca_fraction),
+    }
 }
 
-/// PB results for `inp` at wall charge `sigma` [e/Å²]; σ is not rounded to whole ions,
-/// so this traces a smooth theory curve.
-pub fn pb_summary(inp: &Inputs, sigma: f64) -> Option<PbSummary> {
-    pb_reference(inp, sigma).map(|pb| PbSummary::from(&pb, inp.delta_g()))
+/// PB results; pass unrounded σ and composition to trace a smooth theory curve.
+pub fn pb_summary(composition: Composition, sigma: f64, half_gap: f64) -> Option<PbSummary> {
+    pb_reference(composition, sigma, half_gap).map(|pb| PbSummary::from(&pb))
 }
 
 /// Fraction of the counterion charge carried by Ca²⁺.
@@ -482,16 +542,26 @@ pub fn stat(report: &serde_yml::Value, key: &str) -> Option<(f64, f64)> {
 mod tests {
     use super::*;
 
+    fn open_dg(c: Composition) -> f64 {
+        match c {
+            Composition::Open { delta_g } => delta_g,
+            Composition::Closed { .. } => panic!("expected an open slit"),
+        }
+    }
+
     #[test]
-    fn delta_g_from_bulk_activities() {
+    fn input_modes_reduce_to_open_or_closed_composition() {
         let rt = R_IN_KJ_PER_MOL * TEMPERATURE;
         let with = |na, ca| Inputs { exchange: Exchange::BulkActivities, a_na_mm: na, a_ca_mm: ca, ..Inputs::default() };
         // a(Ca)/a(Na)² = 0.01/0.1² = 1 ⇒ ΔG° = 0.
-        assert!(with(100.0, 10.0).delta_g().abs() < 1e-12);
+        assert!(open_dg(with(100.0, 10.0).composition()).abs() < 1e-12);
         // 0.001/0.01² = 10 ⇒ ΔG° = −RT ln 10.
-        assert!((with(10.0, 1.0).delta_g() + rt * 10f64.ln()).abs() < 1e-12);
+        assert!((open_dg(with(10.0, 1.0).composition()) + rt * 10f64.ln()).abs() < 1e-12);
         // Direct mode ignores the activities.
-        assert_eq!(Inputs { exchange: Exchange::DeltaG, dg: 3.0, ..with(10.0, 1.0) }.delta_g(), 3.0);
+        assert_eq!(open_dg(Inputs { exchange: Exchange::DeltaG, dg: 3.0, ..with(10.0, 1.0) }.composition()), 3.0);
+        // Fixed composition ignores ΔG° and activities alike.
+        let closed = Inputs { exchange: Exchange::FixedFraction, ca_fraction: 0.3, dg: 3.0, ..with(10.0, 1.0) };
+        assert!(closed.composition() == Composition::Closed { ca_fraction: 0.3 });
     }
 
     #[test]
@@ -518,7 +588,7 @@ mod tests {
         let rt = R_IN_KJ_PER_MOL * TEMPERATURE;
         let inp = Inputs { dg: -rt * 10f64.ln(), ..Inputs::default() };
         let d = Derived::from(&inp);
-        let pb = pb_reference(&inp, d.sigma_eff).expect("PB converges");
+        let pb = pb_reference(d.composition, d.sigma_eff, inp.lz / 2.0).expect("PB converges");
         // Local exchange equilibrium in molar units: (c_Ca/c°)/(c_Na/c°)² = K = 10 at every z.
         for z in [0.0, 4.0, -9.0] {
             let (na, ca) = pb.at(z);
@@ -528,6 +598,22 @@ mod tests {
         // Counterions in the half gap neutralize one wall of charge σ_eff.
         let (na, ca) = pb.mean();
         assert!(((na + 2.0 * ca) * inp.lz / 2.0 - d.sigma_eff).abs() < 1e-6 * d.sigma_eff);
+    }
+
+    #[test]
+    fn pb_closed_slit_holds_composition_and_reports_equilibrium_bulk() {
+        let (sigma, a) = (0.014, 10.0);
+        let closed = pb_summary(Composition::Closed { ca_fraction: 0.3 }, sigma, a).expect("PB converges");
+        assert!((closed.ca_fraction - 0.3).abs() < 1e-6, "fraction {}", closed.ca_fraction);
+        // Counterions over the half gap neutralize the wall: (c_Na + 2 c_Ca)·a = σ.
+        let charge = (closed.na_mm + 2.0 * closed.ca_mm) * 1e-3 * MOLAR_TO_INV_ANGSTROM3 * a;
+        assert!((charge / sigma - 1.0).abs() < 1e-6, "charge ratio {}", charge / sigma);
+        // An open slit at the reported ΔG° is the same state.
+        let open = pb_summary(Composition::Open { delta_g: closed.delta_g }, sigma, a).expect("PB converges");
+        assert!((open.ca_fraction - 0.3).abs() < 1e-6 && (open.p / closed.p - 1.0).abs() < 1e-6);
+        // No Ca²⁺ at all is the pure-Na⁺ limit.
+        let na_only = pb_summary(Composition::Closed { ca_fraction: 0.0 }, sigma, a).expect("PB converges");
+        assert_eq!(na_only.ca_mm, 0.0);
     }
 
     #[test]
@@ -569,6 +655,35 @@ mod tests {
         assert_eq!(d.total_charge, 80, "Guldbrand default should be 80 charges");
         assert_eq!(d.k, 40);
         assert_eq!(d.ca_slots, 20);
+    }
+
+    #[test]
+    fn closed_slit_keeps_composition_when_the_gap_changes() {
+        // Olle's case: fixed surfactant mix, water changes 2a; the Ca²⁺ share must not move.
+        for lz in [21.0, 10.0] {
+            let inp = Inputs { exchange: Exchange::FixedFraction, ca_fraction: 0.5, lz, n_sweeps: 1000, ..Inputs::default() };
+            let mut sim = Sim::build(&inp).expect("build");
+            while !sim.advance(500).expect("advance") {}
+            let s = sim.summary();
+            let x = s.ca_fraction.expect("sampled");
+            assert!((x - 0.5).abs() < 1e-12, "2a={lz}: MC fraction {x}");
+            assert!(s.selectivity.is_none() && s.delta_g.is_none(), "no bulk equilibrium in a closed MC run");
+            let pb = s.pb.expect("PB converges");
+            assert!((pb.ca_fraction - 0.5).abs() < 1e-6 && pb.delta_g.is_finite(), "2a={lz}: PB {}", pb.ca_fraction);
+        }
+    }
+
+    #[test]
+    fn closed_fraction_rounds_to_whole_ca_per_wall() {
+        // 20 Ca²⁺ slots per wall: 0.33·20 = 6.6 → 7 Ca²⁺, i.e. 14 of 40 charges = 0.35.
+        let inp = Inputs { exchange: Exchange::FixedFraction, ca_fraction: 0.33, ..Inputs::default() };
+        let d = Derived::from(&inp);
+        assert_eq!(d.ca_per_half, 7);
+        assert!(d.composition == Composition::Closed { ca_fraction: 0.35 });
+        // Open slits start Na⁺-only and let the exchange move set the mix.
+        let open = Derived::from(&Inputs::default());
+        assert_eq!(open.ca_per_half, 0);
+        assert!(open.composition == Composition::Open { delta_g: 20.0 });
     }
 
     #[test]

@@ -55,6 +55,11 @@ const HELP_SELECTIVITY: &str = "([Ca²⁺]/c°)/([Na⁺]/c°)² in the slit divi
     1 = slit composition as in an ideal solution with the bulk's exchange equilibrium;\n\
     > 1 = the slit takes up more Ca²⁺ (electrostatics and the uneven profile both raise it).";
 
+const HELP_DG_EQ: &str = "ΔG° (2 Na⁺ ⇌ Ca²⁺) of a bulk solution in exchange equilibrium with the slit.\n\
+    Open slit: the input. Fixed composition: solved for in Poisson–Boltzmann; the simulation gives none (–).";
+const HELP_FIXED_FRACTION: &str = "Share of the counterion charge carried by Ca²⁺, held fixed: a closed slit, as in a \
+    lamellar phase whose surfactant mix sets Na:Ca and water only changes 2a. No exchange with a bulk.";
+
 fn fmt_num(v: Option<f64>, digits: usize) -> String {
     match v {
         Some(v) if v.is_finite() => format!("{v:.digits$}"),
@@ -99,7 +104,7 @@ fn results_grid(ui: &mut egui::Ui, s: &Summary) {
     egui::Grid::new("results").num_columns(3).striped(true).show(ui, |ui| {
         ui.label("");
         ui.strong("simulation").on_hover_text("Monte Carlo: explicit ions, includes ion–ion correlations.");
-        ui.strong("Poisson–Boltzmann").on_hover_text("Mean-field theory for the same walls and exchange equilibrium: no correlations.");
+        ui.strong("Poisson–Boltzmann").on_hover_text("Mean-field theory for the same walls and Na⁺/Ca²⁺ mix: no correlations.");
         ui.end_row();
         let mut row = |name: &str, mc: String, pb: String, hover: &str| {
             ui.label(name).on_hover_text(hover);
@@ -114,6 +119,7 @@ fn results_grid(ui: &mut egui::Ui, s: &Summary) {
         row("[Ca²⁺] [mM]", fmt_num(s.ca_mm, 1), fmt_num(pb.map(|p| p.ca_mm), 1), "Mean Ca²⁺ concentration over the slit.");
         row("Ca²⁺ charge fraction", fmt_num(s.ca_fraction, 3), fmt_num(pb.map(|p| p.ca_fraction), 3), HELP_CA_FRACTION);
         row("selectivity K_sel", fmt_num(s.selectivity, 2), fmt_num(pb.map(|p| p.selectivity), 2), HELP_SELECTIVITY);
+        row("bulk ΔG° in equilibrium [kJ/mol]", fmt_num(s.delta_g, 2), fmt_num(pb.map(|p| p.delta_g), 2), HELP_DG_EQ);
     });
 }
 
@@ -276,7 +282,7 @@ impl eframe::App for App {
                 });
             });
             ui.label("Osmotic pressure between two charged planes (Guldbrand et al. 1984).")
-                .on_hover_text("Two uniformly charged walls with explicit point-charge counterions; the mono/divalent mix is set by the exchange free energy ΔG°.");
+                .on_hover_text("Two uniformly charged walls with explicit point-charge counterions; the mono/divalent mix is set either by exchange with a bulk (ΔG°) or held fixed.");
             egui::Grid::new("input_grid").num_columns(2).show(ui, |ui| {
                 let mut changed = false;
                 ui.label("surface charge σ");
@@ -311,7 +317,7 @@ impl eframe::App for App {
                 changed |= input_field(ui, "plate separation 2a [Å]", &mut self.inputs.lz, 0.5, 4.0..=60.0,
                     "Wall-to-wall distance. Guldbrand: 21 Å (monovalent), 12 Å (divalent attraction).");
 
-                ui.label("Na⁺/Ca²⁺ exchange set by");
+                ui.label("Na⁺/Ca²⁺ mix set by");
                 ui.horizontal(|ui| {
                     changed |= ui
                         .radio_value(&mut self.inputs.exchange, Exchange::DeltaG, "ΔG°")
@@ -320,6 +326,10 @@ impl eframe::App for App {
                     changed |= ui
                         .radio_value(&mut self.inputs.exchange, Exchange::BulkActivities, "bulk activities")
                         .on_hover_text("Enter bulk ion activities; ΔG° = −RT ln[a(Ca²⁺)/a(Na⁺)²]. Exact, no activity-coefficient model.")
+                        .changed();
+                    changed |= ui
+                        .radio_value(&mut self.inputs.exchange, Exchange::FixedFraction, "fixed composition")
+                        .on_hover_text(HELP_FIXED_FRACTION)
                         .changed();
                 });
                 ui.end_row();
@@ -333,8 +343,33 @@ impl eframe::App for App {
                         changed |= input_field(ui, "bulk a(Na⁺) [mM]", &mut self.inputs.a_na_mm, 0.1, 1e-3..=5000.0, tip);
                         changed |= input_field(ui, "bulk a(Ca²⁺) [mM]", &mut self.inputs.a_ca_mm, 0.1, 1e-6..=5000.0, tip);
                         ui.label("⇒ ΔG°");
-                        ui.label(format!("{:.3} kJ/mol", self.inputs.delta_g())).on_hover_text(DG_TOOLTIP);
+                        if let Composition::Open { delta_g } = self.inputs.composition() {
+                            ui.label(format!("{delta_g:.3} kJ/mol")).on_hover_text(DG_TOOLTIP);
+                        }
                         ui.end_row();
+                    }
+                    Exchange::FixedFraction => {
+                        changed |= input_field(ui, "Ca²⁺ charge fraction", &mut self.inputs.ca_fraction, 0.01, 0.0..=1.0,
+                            HELP_FIXED_FRACTION);
+                        let d = Derived::from(&self.inputs);
+                        if let Composition::Closed { ca_fraction } = d.composition {
+                            ui.label("⇒ simulated");
+                            let text = format!("{} Ca²⁺ per wall, fraction {ca_fraction:.3}", d.ca_per_half);
+                            // Whole ions only: small boxes cannot hit small fractions.
+                            let off = (ca_fraction - self.inputs.ca_fraction).abs() > 0.005;
+                            let label = if off {
+                                ui.colored_label(ui.visuals().warn_fg_color, text)
+                            } else {
+                                ui.label(text)
+                            };
+                            label.on_hover_text(format!(
+                                "Rounded to whole Ca²⁺: steps of {:.3} with {} Ca²⁺ slots per wall. \
+                                 Enlarge the lateral box for a finer composition.",
+                                1.0 / d.ca_slots as f64,
+                                d.ca_slots
+                            ));
+                            ui.end_row();
+                        }
                     }
                 }
                 changed |= input_field(ui, "number of sweeps", &mut self.inputs.n_sweeps, 500.0, 1000..=2_000_000,
@@ -478,7 +513,7 @@ impl App {
                 ui.radio_value(&mut c.variable, ScanVariable::Separation, "plate separation 2a")
                     .on_hover_text("Force curve p(2a): Guldbrand's repulsion → attraction with Ca²⁺.");
                 ui.radio_value(&mut c.variable, ScanVariable::Sigma, "surface charge σ")
-                    .on_hover_text("Composition against σ at fixed bulk exchange equilibrium.");
+                    .on_hover_text("Against σ at fixed bulk exchange equilibrium, or at fixed composition.");
                 if c.variable != before {
                     (c.from, c.to) = match c.variable {
                         ScanVariable::Separation => (10.0, 30.0),

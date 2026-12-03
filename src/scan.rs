@@ -99,14 +99,19 @@ impl Scan {
             ScanVariable::Sigma => "sigma_eff_e_per_A2",
         };
         let mut out = format!(
-            "# double-layer-gui {} scan: Lxy={} A, sigma={} e/A2, 2a={} A, dG={:.4} kJ/mol, sweeps/point={}\n\
+            "# double-layer-gui {} scan: Lxy={} A, sigma={} e/A2, 2a={} A, {}, sweeps/point={}\n\
              {x_name},samples,p_ideal_mM,p_ideal_err,p_corr_mM,p_corr_err,p_osm_mM,p_osm_err,Na_mM,Ca_mM,\
              Ca_charge_fraction,K_sel,PB_p_mM,PB_Na_mM,PB_Ca_mM,PB_Ca_charge_fraction,PB_K_sel\n",
             env!("CARGO_PKG_VERSION"),
             b.lxy,
             b.sigma,
             b.lz,
-            b.delta_g(),
+            // Separation scans simulate one rounded composition; σ scans re-round per point.
+            match self.spec.variable {
+                ScanVariable::Separation => Derived::from(b).composition,
+                ScanVariable::Sigma => b.composition(),
+            }
+            .describe(),
             b.n_sweeps,
         );
         let num = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.6}"));
@@ -149,12 +154,16 @@ impl Scan {
             .filter_map(|i| {
                 let x = linspace(self.spec.from, self.spec.to, PB_CURVE_POINTS, i);
                 let inp = self.inputs_at(x);
-                // Separation scans keep the simulated (ion-rounded) σ; σ scans use x as is.
-                let sigma = match self.spec.variable {
-                    ScanVariable::Separation => Derived::from(&inp).sigma_eff,
-                    ScanVariable::Sigma => x,
+                // Separation scans keep the simulated (ion-rounded) σ and composition, as the MC
+                // points do; σ scans use the requested values for a smooth curve.
+                let (sigma, composition) = match self.spec.variable {
+                    ScanVariable::Separation => {
+                        let d = Derived::from(&inp);
+                        (d.sigma_eff, d.composition)
+                    }
+                    ScanVariable::Sigma => (x, inp.composition()),
                 };
-                pb_summary(&inp, sigma).map(|pb| (x, pb))
+                pb_summary(composition, sigma, inp.lz / 2.0).map(|pb| (x, pb))
             })
             .collect()
     }
@@ -178,7 +187,7 @@ fn linspace(from: f64, to: f64, n: usize, i: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::Inputs;
+    use crate::sim::{Exchange, Inputs};
 
     fn run_to_end(scan: &mut Scan) {
         while !scan.is_finished() {
@@ -197,6 +206,23 @@ mod tests {
             assert_eq!(p.summary.half_gap, p.x / 2.0);
             assert!(p.summary.p_osm.is_some(), "each point was sampled");
         }
+    }
+
+    #[test]
+    fn closed_separation_scan_holds_the_simulated_composition() {
+        // 0.33 rounds to 7 of 20 Ca²⁺ per wall = 0.35; MC and the PB curve must both use that.
+        let base = Inputs { exchange: Exchange::FixedFraction, ca_fraction: 0.33, n_sweeps: 1000, ..Inputs::default() };
+        let mut scan = Scan::new(ScanSpec { variable: ScanVariable::Separation, from: 10.0, to: 30.0, points: 2, base });
+        run_to_end(&mut scan);
+        for p in scan.points() {
+            let x = p.summary.ca_fraction.expect("sampled");
+            assert!((x - 0.35).abs() < 1e-12, "2a={}: MC fraction {x}", p.x);
+        }
+        assert!(!scan.pb_curve().is_empty());
+        for (gap, pb) in scan.pb_curve() {
+            assert!((pb.ca_fraction - 0.35).abs() < 1e-6, "2a={gap}: PB fraction {}", pb.ca_fraction);
+        }
+        assert!(scan.csv().contains("Ca_fraction=0.35"), "provenance names the fixed composition");
     }
 
     #[test]

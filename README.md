@@ -33,6 +33,15 @@ then served at `https://mlund.github.io/double-layer-gui/`.
 
 ## Inputs
 
-Surface charge density, x–y box length, z gap (= 2a), the `2 Na⁺ ⇌ Ca²⁺` swap
-free energy `dG`, and the number of sweeps. Defaults reproduce the Guldbrand
-monovalent case.
+Surface charge density, x–y box length, z gap (= 2a), the Na⁺/Ca²⁺ mix, and the
+number of sweeps. Defaults reproduce the Guldbrand monovalent case.
+
+The mix is set one of two ways:
+
+- **Open slit**: exchange `2 Na⁺ ⇌ Ca²⁺` with a bulk at a given `dG` (or given
+  bulk activities). The composition then changes with 2a and σ.
+- **Fixed composition**: a closed slit with a fixed Ca²⁺ charge fraction, as in
+  a lamellar phase whose surfactant mix sets Na:Ca while added water only
+  changes 2a. The fraction is rounded to whole Ca²⁺ ions, so small fractions
+  need a larger box. Poisson–Boltzmann reports the bulk `dG` that would be in
+  equilibrium with the slit.

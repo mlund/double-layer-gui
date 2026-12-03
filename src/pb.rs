@@ -41,6 +41,53 @@ impl PbSolution {
         Some(s)
     }
 
+    /// Closed slit: solve for the K' whose mean Ca²⁺ charge fraction is `ca_fraction`.
+    /// The fraction rises monotonically and smoothly with ln K', so Illinois regula falsi
+    /// converges in ~10 solves where bisection needs ~45; scans solve this per curve point.
+    pub fn solve_fraction(bjerrum: f64, sigma: f64, half_gap: f64, ca_fraction: f64) -> Option<Self> {
+        if ca_fraction <= 0.0 {
+            return Self::solve(bjerrum, sigma, half_gap, 0.0);
+        }
+        let solve = |ln_k: f64| Self::solve(bjerrum, sigma, half_gap, ln_k.exp());
+        let residual = |s: &Self| {
+            let (na, ca) = s.mean();
+            2.0 * ca / (na + 2.0 * ca) - ca_fraction
+        };
+        // K' in Å³; the ends are ≈ pure Na⁺ and pure Ca²⁺, so they bracket any 0 < x < 1.
+        let (mut a, mut b) = (1e-10_f64.ln(), 1e15_f64.ln());
+        let (mut fa, mut fb) = (residual(&solve(a)?), residual(&solve(b)?));
+        if fb <= 0.0 {
+            return solve(b); // x ≈ 1: as much Ca²⁺ as the bracket allows
+        }
+        let mut best = solve(a)?;
+        let mut side = 0;
+        for _ in 0..60 {
+            let c = b - fb * (b - a) / (fb - fa);
+            let s = solve(c)?;
+            let fc = residual(&s);
+            best = s;
+            if fc.abs() < 1e-9 {
+                break;
+            }
+            // Keep the root bracketed; halve the stale end's weight so it cannot stall.
+            if fc * fb < 0.0 {
+                (a, fa) = (b, fb);
+                side = 0;
+            } else if side == 1 {
+                fa *= 0.5;
+            } else {
+                side = 1;
+            }
+            (b, fb) = (c, fc);
+        }
+        Some(best)
+    }
+
+    /// c_Ca/c_Na² in number densities [Å³]: the exchange constant this slit is in equilibrium with.
+    pub fn exchange_constant(&self) -> f64 {
+        self.k
+    }
+
     fn densities(&self, u: f64) -> (f64, f64) {
         (self.n * u.exp(), self.k * self.n * self.n * (2.0 * u).exp())
     }
